@@ -183,13 +183,14 @@ def get_engine_move(
     for cmd in setup_cmds:
         send(cmd)
 
-    # Wait for readyok or ubgiok (engine is ready to search)
+    # Wait for readyok. The handshake may emit ubgiok/uciok earlier, but search
+    # should start only after the engine has processed setup commands.
     while True:
         raw = proc.stdout.readline()
         if not raw:
             break
         line_str = raw.decode("utf-8", errors="replace").strip()
-        if line_str in ("readyok", "ubgiok", "uciok"):
+        if line_str == "readyok":
             break
 
     # Now send go -- timer starts HERE
@@ -242,12 +243,6 @@ def get_engine_move(
             bestmove = pv[0]
         elif last_info.get("currmove"):
             bestmove = last_info["currmove"]
-
-    # Debug: dump raw output if no move found
-    if bestmove is None:
-        print(f"  [DEBUG] No bestmove found. stdout lines={len(lines)}")
-        for i, l in enumerate(lines[-10:]):
-            print(f"  [DEBUG]   {i}: {l.strip()}")
 
     return bestmove, last_info
 

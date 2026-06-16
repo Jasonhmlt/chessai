@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -28,9 +27,10 @@ struct TTEntry {
     int flag = TT_EXACT;
     Move best_move = Move();
     bool has_best = false;
+    bool occupied = false;
 };
 
-static std::unordered_map<uint64_t, TTEntry> tt;
+static std::vector<TTEntry> tt;
 static size_t tt_max_entries = 1 << 20;
 static Move killer_moves[64][2];
 static int history_score[2][BOARD_H][BOARD_W][BOARD_H][BOARD_W] = {};
@@ -50,37 +50,29 @@ static size_t hash_mb_to_entries(int hash_mb){
 
 static void configure_tt(const MMParams& p){
     tt_max_entries = hash_mb_to_entries(p.hash_mb);
-    if(tt.size() > tt_max_entries){
+    if(tt.size() != tt_max_entries){
         tt.clear();
+        tt.resize(tt_max_entries);
     }
-}
-
-static void clear_search_heuristics(){
-    for(int ply = 0; ply < 64; ply++){
-        killer_moves[ply][0] = Move();
-        killer_moves[ply][1] = Move();
-    }
-    std::fill(&history_score[0][0][0][0][0],
-              &history_score[0][0][0][0][0] + 2 * BOARD_H * BOARD_W * BOARD_H * BOARD_W,
-              0);
 }
 
 static bool is_valid_board_move(State* state, const Move& move){
+    (void)state;
     int fr = (int)move.first.first;
     int fc = (int)move.first.second;
     int tr = (int)move.second.first;
     int tc = (int)move.second.second;
-    return fr >= 0 && fr < state->board_h()
-        && fc >= 0 && fc < state->board_w()
-        && tr >= 0 && tr < state->board_h()
-        && tc >= 0 && tc < state->board_w();
+    return fr >= 0 && fr < BOARD_H
+        && fc >= 0 && fc < BOARD_W
+        && tr >= 0 && tr < BOARD_H
+        && tc >= 0 && tc < BOARD_W;
 }
 
 static bool is_capture(State* state, const Move& move){
     int opp = 1 - state->player;
     int tr = (int)move.second.first;
     int tc = (int)move.second.second;
-    if(tr < 0 || tr >= state->board_h() || tc < 0 || tc >= state->board_w()){
+    if(tr < 0 || tr >= BOARD_H || tc < 0 || tc >= BOARD_W){
         return false;
     }
     return state->piece_at(opp, tr, tc) != 0;
@@ -102,7 +94,7 @@ static int move_order_score(
 
     int attacker = state->piece_at(self, fr, fc);
     int victim = 0;
-    if(tr >= 0 && tr < state->board_h() && tc >= 0 && tc < state->board_w()){
+    if(tr >= 0 && tr < BOARD_H && tc >= 0 && tc < BOARD_W){
         victim = state->piece_at(opp, tr, tc);
     }
 
@@ -125,12 +117,12 @@ static int move_order_score(
             score += history_score[self][fr][fc][tr][tc];
         }
     }
-    if(attacker == 1 && (tr == 0 || tr == state->board_h() - 1)){
+    if(attacker == 1 && (tr == 0 || tr == BOARD_H - 1)){
         score += PIECE_VALUES[5] - PIECE_VALUES[1];
     }
 
-    int center_r = state->board_h() / 2;
-    int center_c = state->board_w() / 2;
+    int center_r = BOARD_H / 2;
+    int center_c = BOARD_W / 2;
     score -= std::abs(tr - center_r) + std::abs(tc - center_c);
     return score;
 }
@@ -167,13 +159,13 @@ static std::vector<Move> ordered_moves(
 ){
     std::vector<ScoredMove> scored;
     scored.reserve(state->legal_actions.size());
+    MMParams defaults;
+    const MMParams& params = p ? *p : defaults;
 
     for(const auto& move : state->legal_actions){
         if(captures_only && !is_capture(state, move)){
             continue;
         }
-        MMParams defaults;
-        const MMParams& params = p ? *p : defaults;
         scored.push_back({move, move_order_score(state, move, ply, tt_entry, params)});
     }
 
@@ -190,11 +182,14 @@ static std::vector<Move> ordered_moves(
 }
 
 static const TTEntry* probe_tt(uint64_t key){
-    auto it = tt.find(key);
-    if(it == tt.end() || it->second.key != key){
+    if(tt.empty()){
         return nullptr;
     }
-    return &it->second;
+    const TTEntry& entry = tt[key % tt.size()];
+    if(!entry.occupied || entry.key != key){
+        return nullptr;
+    }
+    return &entry;
 }
 
 static bool tt_lookup(uint64_t key, int depth, int alpha, int beta, int& out_score){
@@ -218,14 +213,14 @@ static bool tt_lookup(uint64_t key, int depth, int alpha, int beta, int& out_sco
 }
 
 static void tt_store(uint64_t key, int depth, int score, int flag, const Move& best_move, bool has_best){
-    if(tt.size() > tt_max_entries){
-        tt.clear();
-    }
-    auto it = tt.find(key);
-    if(it != tt.end() && it->second.depth > depth){
+    if(tt.empty()){
         return;
     }
-    tt[key] = TTEntry{key, depth, score, flag, best_move, has_best};
+    TTEntry& entry = tt[key % tt.size()];
+    if(entry.occupied && entry.key == key && entry.depth > depth){
+        return;
+    }
+    entry = TTEntry{key, depth, score, flag, best_move, has_best, true};
 }
 
 static int quiescence(
@@ -293,7 +288,7 @@ static int quiescence(
     uint64_t h = state->hash();
     history.push(h);
 
-    int stand_pat = state->evaluate(p.use_kp_eval, p.use_eval_mobility, &history);
+    int stand_pat = state->evaluate(p.use_kp_eval, false, &history);
     if(stand_pat >= beta){
         history.pop(h);
         return beta;
@@ -498,7 +493,6 @@ SearchResult MiniMax::search(
     ctx.reset();
     MMParams p = MMParams::from_map(ctx.params);
     configure_tt(p);
-    clear_search_heuristics();
     SearchResult result;
     int search_depth = std::max(0, depth + p.depth_bonus);
     result.depth = search_depth;
